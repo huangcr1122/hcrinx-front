@@ -242,9 +242,84 @@
     </el-card>
 
 
-    <el-dialog :visible.sync="traceTableVisible" title="调用链" width="99%" custom-class="compact-dialog">
+    <el-dialog :visible.sync="traceTableVisible" title="调用链" width="99%" custom-class="compact-dialog trace-dialog">
+      <div class="trace-toolbar">
+        <el-radio-group v-model="traceView" size="mini" @change="onTraceViewChange">
+          <el-radio-button label="waterfall">时间轴</el-radio-button>
+          <el-radio-button label="tree">调用树</el-radio-button>
+        </el-radio-group>
+        <div class="trace-summary">
+          <span>总耗时 <b>{{ traceSummary.total }}ms</b></span>
+          <span>调用 <b>{{ traceSummary.count }}</b></span>
+          <span :class="{ 'is-bad': traceSummary.errors > 0 }">异常 <b>{{ traceSummary.errors }}</b></span>
+          <span class="trace-summary__slow" :title="traceSummary.slowest">最慢 {{ traceSummary.slowest }}</span>
+        </div>
+      </div>
 
-      <div ref="trace0" style="height: 800px; width: 100%;"></div>
+      <div class="trace-body">
+        <div class="trace-main">
+          <div v-show="traceView === 'waterfall'" class="wf">
+            <div class="wf-head">
+              <span class="wf-head__name">调用</span>
+              <span class="wf-head__bar">耗时分布（总 {{ traceSummary.total }}ms）</span>
+            </div>
+            <div class="wf-body">
+              <div
+                v-for="(row, idx) in traceRows"
+                :key="idx"
+                class="wf-row"
+                :class="{ 'is-active': selectedTrace && selectedTrace.rid === row.rid }"
+                @click="selectedTrace = row"
+              >
+                <span class="wf-name" :style="{ paddingLeft: row.indent + 'px' }">
+                  <i class="wf-dot" :class="row.statusClass"></i>
+                  <span class="wf-app">{{ row.tapp || row.fapp }}</span>
+                  <span class="wf-func" :title="row.func">{{ row.func }}</span>
+                  <span class="wf-cost" :class="row.statusClass">{{ row.costtime }}ms</span>
+                </span>
+                <span class="wf-track">
+                  <span
+                    class="wf-bar"
+                    :class="row.statusClass"
+                    :style="{ left: row.offsetPct + '%', width: row.widthPct + '%' }"
+                    :title="row.func + ' · ' + row.costtime + 'ms'"
+                  ></span>
+                </span>
+              </div>
+            </div>
+          </div>
+          <div v-show="traceView === 'tree'" ref="trace0" class="trace-tree"></div>
+        </div>
+
+        <div v-if="selectedTrace" class="trace-detail">
+          <div class="td-head">
+            <span class="td-title" :title="selectedTrace.func">{{ selectedTrace.func }}</span>
+            <el-tag
+              size="mini"
+              :type="selectedTrace.errcode > 80 ? 'danger' : selectedTrace.rpclog < 0 ? 'warning' : 'success'"
+            >
+              {{ selectedTrace.costtime }}ms
+            </el-tag>
+          </div>
+          <div class="td-meta">
+            <span>{{ selectedTrace.fapp }} → {{ selectedTrace.tapp }}</span>
+            <span>{{ selectedTrace.ts }}</span>
+            <span>code {{ selectedTrace.code }}</span>
+          </div>
+          <div class="td-section">
+            <div class="td-label">请求参数</div>
+            <pre class="td-pre">{{ prettyJson(selectedTrace.request) }}</pre>
+          </div>
+          <div v-if="selectedTrace.response" class="td-section">
+            <div class="td-label">响应</div>
+            <pre class="td-pre">{{ prettyJson(selectedTrace.response) }}</pre>
+          </div>
+          <div v-if="selectedTrace.msg" class="td-section">
+            <div class="td-label">消息</div>
+            <pre class="td-pre">{{ selectedTrace.msg }}</pre>
+          </div>
+        </div>
+      </div>
     </el-dialog>
 
     <el-dialog :visible.sync="showJson" width="66%" title="数据预览" custom-class="compact-dialog">
@@ -338,6 +413,11 @@ export default {
       historyFunc: [],
       historyCaller: [],
       traceTableVisible: false,
+      traceView: 'waterfall',
+      traceRows: [],
+      traceTreeData: null,
+      selectedTrace: null,
+      traceSummary: { total: 0, count: 0, errors: 0, slowest: '-' },
       showJson: false,
       jsonData: {},
       showLog: false,
@@ -552,15 +632,24 @@ export default {
     showTraceTable(item) {
       this.loading = true;
       request({
+        method: 'post',
         url: "/admin/rpclog/getTraceMemos",
-        params: {
+        data: {
           rid: item.rid,
           trace: item.trace
         }
       }).then((res) => {
-        this.traceTableVisible = true;
         item.children = res.data;
         item.response0 = res.msg;
+        this.traceRows = this.buildTraceRows(item, res.data);
+        this.selectedTrace = this.traceRows[0];
+        const slowest = this.traceRows.reduce((a, b) => (b.costtime > a.costtime ? b : a), this.traceRows[0]);
+        this.traceSummary = {
+          total: item.costtime,
+          count: this.traceRows.length,
+          errors: this.traceRows.filter(x => x.errcode > 80 || x.rpclog < 0).length,
+          slowest: slowest ? slowest.func + ' ' + slowest.costtime + 'ms' : '-'
+        };
         const data = {
           app: item.fapp,
           appip: item.fappip,
@@ -571,21 +660,18 @@ export default {
           response: item.response0,
           children: this.formatTraceData([item])
         };
-        this.$nextTick(() => {
-          if (item.fapp === 'router') {
-            data.app = '网关';
-            this.initEchartsTrace0({
+        this.traceTreeData = item.fapp === 'router'
+          ? {
               app: 'HTTP客户端',
               appip: item.clientip,
               type: 'node',
               useragent: item.useragent,
               referer: item.referer,
-              children: [data]
-            });
-          } else {
-            this.initEchartsTrace0(data);
-          }
-        });
+              children: [Object.assign(data, { app: '网关' })]
+            }
+          : data;
+        this.traceView = 'waterfall';
+        this.traceTableVisible = true;
       }).finally(() => {
         this.loading = false;
       });
@@ -610,6 +696,76 @@ export default {
         }];
         return x;
       });
+    },
+    buildTraceRows(root, children) {
+      const rows = [];
+      const push = (node, depth) => {
+        rows.push({
+          rid: node.rid,
+          depth: depth,
+          indent: Math.min(depth, 8) * 14 + 8,
+          fapp: node.fapp,
+          tapp: node.tapp,
+          func: node.func,
+          ts: node.ts,
+          costtime: node.costtime || 0,
+          code: node.code,
+          msg: node.msg,
+          request: node.request,
+          response: node.response0 || node.response,
+          errcode: node.errcode,
+          rpclog: node.rpclog
+        });
+      };
+      const walk = (node, depth) => {
+        push(node, depth);
+        (node.children || []).forEach(x => walk(x, depth + 1));
+      };
+      push(root, 0);
+      (children || []).forEach(x => walk(x, 1));
+
+      const parse = (value) => {
+        if (!value) return null;
+        const time = Date.parse(String(value).replace(/-/g, '/'));
+        return isNaN(time) ? null : time;
+      };
+      const rootStart = parse(root.ts);
+      let end = rootStart === null ? 0 : rootStart + (root.costtime || 0);
+      rows.forEach(row => {
+        const start = parse(row.ts);
+        if (start !== null) end = Math.max(end, start + row.costtime);
+      });
+      const total = Math.max(end - (rootStart === null ? 0 : rootStart), 1);
+      let fallback = 0;
+      rows.forEach(row => {
+        const start = parse(row.ts);
+        const offset = start === null || rootStart === null ? fallback : Math.max(start - rootStart, 0);
+        if (start === null) fallback += row.costtime;
+        row.offsetPct = Math.min((offset / total) * 100, 99.4);
+        row.widthPct = Math.max((row.costtime / total) * 100, 0.6);
+        row.statusClass = row.errcode > 80 ? 'is-error' : row.rpclog < 0 ? 'is-warn' : 'is-ok';
+      });
+      return rows;
+    },
+    onTraceViewChange(view) {
+      if (view === 'tree' && this.traceTreeData) {
+        this.$nextTick(() => this.initEchartsTrace0(this.traceTreeData));
+      }
+    },
+    prettyJson(value) {
+      if (value === undefined || value === null || value === '') return '';
+      if (typeof value !== 'string') {
+        try {
+          return JSON.stringify(value, null, 2);
+        } catch (e) {
+          return String(value);
+        }
+      }
+      try {
+        return JSON.stringify(JSON.parse(value), null, 2);
+      } catch (e) {
+        return value;
+      }
     },
     showCache(item) {
       this.loading = true;
@@ -770,6 +926,7 @@ export default {
                 <p><span style="color: #80918e;width: 60px; display: inline-block;line-height: 10px">请求rid</span>:&nbsp;&nbsp;${nodeData.rid.replaceAll('-', '')}</p>
                 <p style="display: -webkit-box;overflow: hidden;white-space: normal !important;text-overflow: ellipsis;word-wrap: break-word;-webkit-line-clamp: 5;  -webkit-box-orient: vertical;">
                 <span style="color: #80918e;width: 60px; display: inline-block;line-height: 10px">请求参数</span>:&nbsp;&nbsp;${nodeData.request}</p>
+                ${nodeData.truncated ? '<p style="color:#E6A23C">子调用层级超过 32 层，未继续展开</p>' : ''}
               </div>`;
             }
             return `<div style="font-size: 13px;line-height: 16px;width: 800px;">
@@ -1227,8 +1384,271 @@ export default {
   }
 }
 
+::v-deep .trace-dialog .el-dialog__body {
+  padding: 0;
+}
 
+.trace-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 16px;
+  background: #fafbfc;
+  border-bottom: 1px solid #e3e6eb;
+}
 
+.trace-summary {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  font-size: 12px;
+  color: #7f8c9b;
 
+  b {
+    color: #2c3e50;
+    font-weight: 600;
+  }
+
+  .is-bad b {
+    color: #f56c6c;
+  }
+}
+
+.trace-summary__slow {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trace-body {
+  display: flex;
+  height: calc(100vh - 240px);
+  min-height: 380px;
+}
+
+.trace-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.trace-tree {
+  flex: 1;
+  min-height: 0;
+}
+
+.wf {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.wf-head {
+  display: flex;
+  padding: 8px 16px;
+  font-size: 12px;
+  color: #7f8c9b;
+  background: #fff;
+  border-bottom: 1px solid #eef0f3;
+}
+
+.wf-head__name {
+  width: 42%;
+  flex: 0 0 42%;
+}
+
+.wf-head__bar {
+  flex: 1;
+}
+
+.wf-body {
+  flex: 1;
+  overflow: auto;
+}
+
+.wf-row {
+  display: flex;
+  align-items: center;
+  height: 30px;
+  font-size: 12px;
+  cursor: pointer;
+  border-bottom: 1px solid #f4f6f8;
+
+  &:hover {
+    background: #f5f9ff;
+  }
+
+  &.is-active {
+    background: #ecf5ff;
+  }
+}
+
+.wf-name {
+  width: 42%;
+  flex: 0 0 42%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 12px;
+  overflow: hidden;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+
+.wf-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #95d475;
+
+  &.is-warn {
+    background: #e6a23c;
+  }
+
+  &.is-error {
+    background: #f56c6c;
+  }
+}
+
+.wf-app {
+  flex: 0 0 auto;
+  color: #909399;
+}
+
+.wf-func {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #2c3e50;
+}
+
+.wf-cost {
+  flex: 0 0 auto;
+  padding-left: 8px;
+  color: #606266;
+  font-family: Consolas, monospace;
+
+  &.is-warn {
+    color: #e6a23c;
+  }
+
+  &.is-error {
+    color: #f56c6c;
+  }
+}
+
+.wf-track {
+  flex: 1;
+  position: relative;
+  height: 100%;
+  margin-right: 16px;
+
+  &::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    pointer-events: none;
+    background: repeating-linear-gradient(
+      to right,
+      #f2f4f7 0,
+      #f2f4f7 1px,
+      transparent 1px,
+      transparent 25%
+    );
+  }
+}
+
+.wf-bar {
+  position: absolute;
+  top: 50%;
+  height: 10px;
+  min-width: 2px;
+  border-radius: 2px;
+  transform: translateY(-50%);
+  background: #95d475;
+  transition: filter 0.15s;
+
+  &:hover {
+    filter: brightness(0.92);
+  }
+
+  &.is-warn {
+    background: #f3d19e;
+  }
+
+  &.is-error {
+    background: #fab6b6;
+  }
+}
+
+.trace-detail {
+  flex: 0 0 360px;
+  width: 360px;
+  padding: 14px 16px;
+  overflow: auto;
+  background: #fcfcfd;
+  border-left: 1px solid #e3e6eb;
+}
+
+.td-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.td-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 600;
+  color: #2c3e50;
+}
+
+.td-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: #909399;
+}
+
+.td-section {
+  margin-top: 14px;
+}
+
+.td-label {
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: #7f8c9b;
+}
+
+.td-pre {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 220px;
+  overflow: auto;
+  font-family: Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #303133;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: #f5f7fa;
+  border: 1px solid #ebeef5;
+  border-radius: 4px;
+}
 </style>
 

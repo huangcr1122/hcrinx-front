@@ -59,8 +59,9 @@
         </el-table-column>
         <el-table-column label="创建时间" prop="createtime" width="170" />
         <el-table-column label="更新时间" prop="updatetime" width="170" />
-        <el-table-column label="操作" width="280" fixed="right">
+        <el-table-column label="操作" width="350" fixed="right">
           <template slot-scope="scope">
+            <el-button v-if="canExecute && scope.row.rid" type="text" class="cron-page__live-btn" @click="openLiveLog(scope.row)">实时日志</el-button>
             <el-button type="text" @click="showTaskLog(scope.row)">执行历史</el-button>
             <el-button
               v-if="canExecute"
@@ -103,7 +104,10 @@
               <span :style="{ color: tasklog.code === -1 ? '#ef4444' : '#10b981' }">
                 {{ tasklog.useragent === '' ? '自动触发' : ('手动触发(' + tasklog.useragent + ')') }}
               </span>
-              <el-button v-if="tasklog.code === 0" type="text" @click="taskLogDetail(tasklog.rid)">查看详情</el-button>
+              <span class="cron-page__timeline-actions">
+                <el-button type="text" @click="openLiveLogByMemo(tasklog)">日志</el-button>
+                <el-button v-if="tasklog.code === 0" type="text" @click="taskLogDetail(tasklog.rid)">查看详情</el-button>
+              </span>
             </div>
             <p class="cron-page__timeline-result" :style="{ color: tasklog.code === -1 ? '#ef4444' : '#10b981' }">
               执行结果：{{ tasklog.msg === '' ? 'SUCCESS' : tasklog.msg }}
@@ -162,6 +166,71 @@
         </el-card>
       </div>
     </el-dialog>
+
+    <el-drawer
+      :visible.sync="liveLogShow"
+      :with-header="false"
+      :wrapper-closable="false"
+      size="62%"
+      custom-class="live-log-drawer"
+      @close="closeLiveLog"
+    >
+      <div class="live-log">
+        <div class="live-log__head">
+          <div class="live-log__title-line">
+            <span class="live-log__title">实时日志</span>
+            <span class="live-log__func">{{ liveFunc }}</span>
+            <span :class="['live-log__state', liveRunning ? 'is-running' : 'is-done']">
+              <i :class="liveRunning ? 'el-icon-loading' : 'el-icon-circle-check'"></i>
+              {{ liveRunning ? '执行中' : '已结束' }}
+            </span>
+            <i class="el-icon-close live-log__close" @click="liveLogShow = false"></i>
+          </div>
+          <div class="live-log__meta">
+            <span class="live-log__rid">RID {{ liveRid }}</span>
+            <span>起始 {{ liveStartText }}</span>
+            <span>已接收 {{ liveLogs.length }} 行</span>
+            <span>更新 {{ liveUpdatedText || '-' }}</span>
+          </div>
+        </div>
+
+        <div class="live-log__toolbar">
+          <el-switch v-model="liveAutoScroll" active-text="自动滚动" />
+          <el-select v-model="liveLevel" size="mini" class="live-log__level-select">
+            <el-option label="全部级别" :value="-1" />
+            <el-option label="INFO 及以上" :value="2" />
+            <el-option label="WARN 及以上" :value="3" />
+            <el-option label="仅 ERROR" :value="4" />
+          </el-select>
+          <el-button size="mini" :icon="livePaused ? 'el-icon-video-play' : 'el-icon-video-pause'" @click="toggleLivePause">
+            {{ livePaused ? '继续' : '暂停' }}
+          </el-button>
+          <el-button size="mini" icon="el-icon-refresh" @click="pollLiveLog(true)">刷新</el-button>
+          <el-button size="mini" icon="el-icon-document-copy" @click="copyLiveLog">复制</el-button>
+          <el-button size="mini" icon="el-icon-download" @click="downloadLiveLog">下载</el-button>
+          <span :class="['live-log__hint', liveError ? 'is-error' : '']">
+            {{ liveError || (livePaused ? '已暂停，点“继续”恢复' : (liveRunning ? '每 2 秒自动拉取' : '任务已结束，可手动刷新')) }}
+          </span>
+        </div>
+
+        <div ref="liveLogBody" class="live-log__body" @scroll="onLiveScroll">
+          <div v-if="liveFilteredLogs.length === 0" class="live-log__empty">
+            {{ liveLoading ? '正在加载日志…' : '暂无日志输出（任务可能还没打印，或当前级别筛选下没有内容）' }}
+          </div>
+          <div v-for="item in liveFilteredLogs" :key="item.__key" :class="['live-log__line', 'is-lv' + item.level]">
+            <span class="live-log__time">{{ item.ts }}</span>
+            <span class="live-log__level" :style="{ color: liveLevelColor[item.level] || '#94a3b8' }">{{ liveLevelName[item.level] || item.level }}</span>
+            <span class="live-log__where" :title="item.clazz + ':' + item.line">{{ shortClazz(item.clazz) }}:{{ item.line }}</span>
+            <span class="live-log__content">{{ item.content }}</span>
+          </div>
+        </div>
+
+        <div class="live-log__foot">
+          <span>{{ liveRunning ? '随任务执行持续输出；单次最多保留最近 3000 行' : '本次执行已结束' }}</span>
+          <span v-if="liveTruncated" class="live-log__warn">日志较多，已丢弃最早的部分</span>
+        </div>
+      </div>
+    </el-drawer>
 
     <el-dialog :visible.sync="showCronDialog" :title="taskRuleAdd ? '新增作业' : '编辑作业'" width="82%" custom-class="compact-dialog">
 
@@ -302,6 +371,27 @@ export default {
       cronChooseOption: [],
       cronChoose: '',
       rpcLog: [],
+      // 实时日志抽屉
+      liveLogShow: false,
+      liveRid: '',
+      liveFunc: '',
+      liveLogs: [],
+      liveCursor: '',
+      liveRunning: false,
+      livePaused: false,
+      liveAutoScroll: true,
+      liveLevel: -1,
+      liveLoading: false,
+      liveTruncated: false,
+      liveUpdatedAt: '',
+      liveStartText: '',
+      liveEmptyRounds: 0,
+      liveError: '',
+      liveTimerId: null,
+      livePolling: false,
+      liveSeen: new Set(),
+      liveLevelName: ['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR'],
+      liveLevelColor: ['#94a3b8', '#16a34a', '#2563eb', '#d97706', '#dc2626'],
       timerId: null,
       countdownTick: 0,
       countdownTimerId: null,
@@ -354,6 +444,10 @@ export default {
     moduleOptions() {
       const modules = [...new Set(this.taskData.map(row => (row.func || '').split('/')[1]).filter(Boolean))];
       return modules.sort();
+    },
+    liveFilteredLogs() {
+      if (this.liveLevel < 0) return this.liveLogs;
+      return this.liveLogs.filter(item => item.level >= this.liveLevel);
     },
     futureExecTimes() {
       const period = Number(this.cronPeriod) * 1000;
@@ -436,6 +530,7 @@ export default {
     if (this.countdownTimerId) {
       clearInterval(this.countdownTimerId);
     }
+    this.stopLiveTimer();
   },
   methods: {
     getCountdown(row) {
@@ -769,6 +864,206 @@ export default {
       }).catch(() => {
         this.$message.info('已取消');
       });
+    },
+    // ===== 实时日志 =====
+    fmtTs(ms) {
+      const d = new Date(ms);
+      const p = (n, w) => String(n).padStart(w || 2, '0');
+      return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+        p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds()) + '.' + p(d.getMilliseconds(), 3);
+    },
+    shortClazz(clazz) {
+      if (!clazz) return '-';
+      const arr = String(clazz).split('.');
+      return arr[arr.length - 1];
+    },
+    openLiveLog(row) {
+      // 运行中的作业：crontime 是本次执行开始时间，往前 2 秒兜住启动阶段的日志
+      const since = row.crontime && row.crontime > 0
+        ? this.fmtTs(row.crontime - 2000)
+        : this.fmtTs(Date.now() - 3600 * 1000);
+      this.startLiveLog(row.rid, row.func, since);
+    },
+    openLiveLogByMemo(memo) {
+      // 执行历史进入：memo.ts 是该次执行的开始时间，且该次执行已结束
+      const since = memo && memo.ts ? memo.ts : this.fmtTs(Date.now() - 3600 * 1000);
+      this.startLiveLog(memo.rid, memo.func, since);
+      this.liveRunning = false;
+    },
+    startLiveLog(rid, func, since) {
+      this.stopLiveTimer();
+      this.liveSeen = new Set();
+      this.liveRid = rid || '';
+      this.liveFunc = func || '';
+      this.liveLogs = [];
+      this.liveCursor = since;
+      this.liveStartText = (since || '').slice(11, 23) || '-';
+      this.liveRunning = true;
+      this.livePaused = false;
+      this.liveLevel = -1;
+      this.liveAutoScroll = true;
+      this.liveUpdatedAt = '';
+      this.liveEmptyRounds = 0;
+      this.liveError = '';
+      this.liveTruncated = false;
+      this.liveLogShow = true;
+      this.$nextTick(() => {
+        this.pollLiveLog(true);
+        this.startLiveTimer();
+      });
+    },
+    startLiveTimer() {
+      this.stopLiveTimer();
+      this.liveTimerId = setInterval(() => this.pollLiveLog(false), 2000);
+    },
+    stopLiveTimer() {
+      if (this.liveTimerId) {
+        clearInterval(this.liveTimerId);
+        this.liveTimerId = null;
+      }
+    },
+    closeLiveLog() {
+      this.stopLiveTimer();
+      this.liveLogShow = false;
+    },
+    toggleLivePause() {
+      this.livePaused = !this.livePaused;
+    },
+    pollLiveLog(force) {
+      if (!this.liveLogShow || !this.liveRid || this.livePolling) return;
+      if (this.livePaused && !force) return;
+      // 页面切到后台时不再拉取，避免无意义的 CK 查询
+      if (document.hidden && !force) return;
+      this.livePolling = true;
+      this.liveLoading = true;
+      request({
+        url: "/admin/cron/taskLogTail",
+        params: {
+          rid: this.liveRid,
+          since: this.liveCursor,
+          limit: 200
+        }
+      }).then((res) => {
+        const data = res.data || {};
+        const logs = data.logs || [];
+        this.liveRunning = !!data.running;
+        this.liveError = '';
+        if (data.cursor) {
+          this.liveCursor = data.cursor;
+        }
+        let added = 0;
+        if (logs.length > 0) {
+          added = this.appendLiveLogs(logs);
+          this.liveEmptyRounds = 0;
+        } else {
+          this.liveEmptyRounds++;
+        }
+        this.liveUpdatedAt = (data.serverTime || '').slice(11, 19);
+        // 任务结束且连续 3 次没有新日志，停止轮询，避免空转
+        if (!this.liveRunning && this.liveEmptyRounds >= 3) {
+          this.stopLiveTimer();
+        }
+        // 单批已满说明还有积压，立即补拉一次；本批没有新增则不再重试，避免同一时间戳的数据导致死循环
+        if (data.more && added > 0) {
+          setTimeout(() => this.pollLiveLog(true), 200);
+        }
+      }).catch(() => {
+        // 失败多为会话失效或链路异常，继续每 2 秒重试只会刷屏，停下来让用户手动刷新
+        this.stopLiveTimer();
+        this.liveError = '日志拉取失败，请点“刷新”重试';
+      }).finally(() => {
+        this.livePolling = false;
+        this.liveLoading = false;
+      });
+    },
+    appendLiveLogs(logs) {
+      const added = [];
+      logs.forEach((item) => {
+        // 增量拉取用 ts >= since，边界会重复，这里按内容去重
+        const key = item.ts + '|' + item.level + '|' + item.clazz + '|' + item.method + '|' + item.line + '|' + item.content;
+        if (this.liveSeen.has(key)) return;
+        this.liveSeen.add(key);
+        item.__key = key;
+        added.push(item);
+      });
+      if (added.length === 0) return 0;
+      const merged = this.liveLogs.concat(added);
+      if (merged.length > 3000) {
+        this.liveLogs = merged.slice(merged.length - 3000);
+        this.liveTruncated = true;
+      } else {
+        this.liveLogs = merged;
+      }
+      // 去重集合只需覆盖展示窗口，长任务下定期重建，避免内存持续增长
+      if (this.liveSeen.size > 6000) {
+        this.liveSeen = new Set(this.liveLogs.map((item) => item.__key));
+      }
+      if (this.liveAutoScroll) {
+        this.$nextTick(this.scrollLiveToBottom);
+      }
+      return added.length;
+    },
+    scrollLiveToBottom() {
+      const el = this.$refs.liveLogBody;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+      }
+    },
+    onLiveScroll() {
+      const el = this.$refs.liveLogBody;
+      if (!el) return;
+      // 用户往上翻时自动关闭跟随，回到底部再打开
+      this.liveAutoScroll = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+    },
+    liveLogText() {
+      return this.liveFilteredLogs.map((item) =>
+        item.ts + ' [' + (this.liveLevelName[item.level] || item.level) + '] ' +
+        (item.clazz || '') + ':' + item.line + ' ' + item.content
+      ).join('\n');
+    },
+    copyLiveLog() {
+      const text = this.liveLogText();
+      if (!text) {
+        this.$message.info('暂无日志可复制');
+        return;
+      }
+      const done = () => this.$message.success('已复制 ' + this.liveFilteredLogs.length + ' 行');
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(done).catch(() => this.fallbackCopy(text, done));
+      } else {
+        this.fallbackCopy(text, done);
+      }
+    },
+    fallbackCopy(text, done) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand('copy');
+        done();
+      } catch (e) {
+        this.$message.error('复制失败，请手动选择日志内容');
+      }
+      document.body.removeChild(ta);
+    },
+    downloadLiveLog() {
+      const text = this.liveLogText();
+      if (!text) {
+        this.$message.info('暂无日志可下载');
+        return;
+      }
+      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = (this.liveFunc || 'cron').replace(/\//g, '_') + '_' + this.liveRid + '.log';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
     }
   }
 };
@@ -949,6 +1244,242 @@ export default {
   .cron-page__list-card {
     min-height: calc(100vh - 220px);
   }
+}
+
+/* ===== 实时日志抽屉（白底） ===== */
+.cron-page__live-btn {
+  color: #16a34a;
+  font-weight: 600;
+}
+
+.cron-page__timeline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+::v-deep .live-log-drawer {
+  background: #ffffff;
+
+  .el-drawer__body {
+    padding: 0;
+    overflow: hidden;
+  }
+}
+
+.live-log {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: #ffffff;
+  color: #1e293b;
+}
+
+.live-log__head {
+  flex: 0 0 auto;
+  padding: 16px 20px 10px;
+  border-bottom: 1px solid #e5e7eb;
+  background: #ffffff;
+}
+
+.live-log__title-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.live-log__title {
+  font-size: 15px;
+  font-weight: 600;
+  color: #0f172a;
+  letter-spacing: 0.5px;
+}
+
+.live-log__func {
+  padding: 2px 8px;
+  border: 1px solid #dbeafe;
+  border-radius: 6px;
+  font-family: 'JetBrains Mono', Consolas, Monaco, monospace;
+  font-size: 12.5px;
+  color: #1d4ed8;
+  background: #eff6ff;
+}
+
+.live-log__state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+
+  &.is-running {
+    color: #15803d;
+    background: #dcfce7;
+  }
+
+  &.is-done {
+    color: #64748b;
+    background: #f1f5f9;
+  }
+}
+
+.live-log__close {
+  margin-left: auto;
+  font-size: 18px;
+  color: #94a3b8;
+  cursor: pointer;
+
+  &:hover {
+    color: #475569;
+  }
+}
+
+.live-log__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-top: 8px;
+  font-family: 'JetBrains Mono', Consolas, Monaco, monospace;
+  font-size: 11.5px;
+  color: #64748b;
+}
+
+.live-log__rid {
+  color: #94a3b8;
+}
+
+.live-log__toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 20px;
+  border-bottom: 1px solid #e5e7eb;
+  background: #f8fafc;
+
+  ::v-deep .el-switch__label {
+    color: #64748b;
+  }
+
+  ::v-deep .el-switch__label.is-active {
+    color: #2563eb;
+  }
+
+  ::v-deep .el-button {
+    background: #ffffff;
+    border-color: #dcdfe6;
+    color: #475569;
+
+    &:hover {
+      background: #f0f7ff;
+      border-color: #bfdbfe;
+      color: #2563eb;
+    }
+  }
+}
+
+.live-log__level-select {
+  width: 128px;
+
+  ::v-deep .el-input__inner {
+    background: #ffffff;
+    border-color: #dcdfe6;
+    color: #334155;
+  }
+}
+
+.live-log__hint {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: #94a3b8;
+
+  &.is-error {
+    color: #dc2626;
+  }
+}
+
+.live-log__body {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 10px 0 20px;
+  background: #ffffff;
+  font-family: 'JetBrains Mono', Consolas, Monaco, monospace;
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+
+.live-log__line {
+  display: flex;
+  gap: 10px;
+  padding: 1px 18px;
+  border-left: 2px solid transparent;
+
+  &:hover {
+    background: #f8fafc;
+  }
+
+  &.is-lv3 {
+    border-left-color: #f59e0b;
+    background: #fffbeb;
+  }
+
+  &.is-lv4 {
+    border-left-color: #ef4444;
+    background: #fef2f2;
+  }
+}
+
+.live-log__time {
+  flex: 0 0 auto;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+.live-log__level {
+  flex: 0 0 46px;
+  font-weight: 600;
+}
+
+.live-log__where {
+  flex: 0 0 auto;
+  max-width: 190px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: #94a3b8;
+}
+
+.live-log__content {
+  flex: 1 1 auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: #1e293b;
+}
+
+.live-log__empty {
+  padding: 56px 20px;
+  text-align: center;
+  color: #94a3b8;
+  font-size: 13px;
+}
+
+.live-log__foot {
+  flex: 0 0 auto;
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 20px;
+  border-top: 1px solid #e5e7eb;
+  background: #f8fafc;
+  font-size: 11.5px;
+  color: #94a3b8;
+}
+
+.live-log__warn {
+  color: #b45309;
 }
 
 </style>
