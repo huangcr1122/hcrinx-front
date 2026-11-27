@@ -65,9 +65,25 @@
           <span class="rule-id">{{ signatureFunc }}</span>
         </el-form-item>
         <el-form-item v-if="signatureAdd" label="令牌函数">
-          <el-select v-model="signatureChoose" placeholder="请选择" size="small" style="width: 100%" @change="signSelected">
-            <el-option v-for="item in signatureChooseOption" :key="item" :label="item" :value="item"></el-option>
+          <el-select
+            v-model="signatureChoose"
+            placeholder="输入模块名或函数名搜索"
+            size="small"
+            style="width: 100%"
+            filterable
+            default-first-option
+            popper-class="signature-page__select-pop"
+            no-match-text="没有匹配的令牌函数"
+            no-data-text="暂无可添加的令牌函数"
+            @change="signSelected"
+          >
+            <el-option-group v-for="group in signatureChooseGroups" :key="group.module" :label="group.label">
+              <el-option v-for="item in group.options" :key="item" :label="item" :value="item"></el-option>
+            </el-option-group>
           </el-select>
+          <div class="signature-page__select-tip">
+            共 {{ signatureChooseTotal }} 个可签名函数，按模块分组；输入模块名或函数名可快速过滤
+          </div>
         </el-form-item>
         <el-form-item label="签名私钥">
           <el-input v-model.trim="signSecretkey" placeholder="16 进制字符串，长度 32 字符"></el-input>
@@ -153,6 +169,34 @@ export default {
         {key: 'active', label: '当前展示', value: this.filteredSignData.length},
       ];
     },
+    // 待添加的令牌函数按模块分组：组间按模块名排序，组内按函数全名排序
+    signatureChooseGroups() {
+      const groups = new Map();
+      this.signatureChooseOption.forEach((func) => {
+        const text = String(func || '').trim();
+        if (!text) {
+          return;
+        }
+        const parts = text.split('/');
+        const module = parts.length >= 3 ? parts[1] : '未分组';
+        if (!groups.has(module)) {
+          groups.set(module, []);
+        }
+        const list = groups.get(module);
+        if (list.indexOf(text) === -1) {
+          list.push(text);
+        }
+      });
+      return Array.from(groups.keys())
+        .sort((a, b) => this.compareText(a, b))
+        .map((module) => {
+          const options = groups.get(module).sort((a, b) => this.compareText(a, b));
+          return {module: module, label: module + '（' + options.length + '）', options: options};
+        });
+    },
+    signatureChooseTotal() {
+      return this.signatureChooseGroups.reduce((total, group) => total + group.options.length, 0);
+    },
   },
   mounted() {
     if (!this.app) {
@@ -162,6 +206,17 @@ export default {
     this.getSignList();
   },
   methods: {
+    // 大小写不敏感比较，大小写相同时再按原始字符比较，保证排序稳定
+    compareText(a, b) {
+      const left = String(a || '');
+      const right = String(b || '');
+      const leftLower = left.toLowerCase();
+      const rightLower = right.toLowerCase();
+      if (leftLower === rightLower) {
+        return left === right ? 0 : (left < right ? -1 : 1);
+      }
+      return leftLower < rightLower ? -1 : 1;
+    },
     resetFilters() {
       this.search = '';
       this.algorithmFilter = 'all';
@@ -236,18 +291,23 @@ export default {
     },
     signAddOrEdit() {
       const description = this.signDescription || '';
-      if (this.signSecretkey == null || this.signSecretkey.length !== 32 || this.signValid == null || description.length > 180) {
+      const signValid = Number(this.signValid);
+      if (this.signatureAdd && !this.signatureChoose) {
+        Message({message: "请选择令牌函数", type: "error", duration: 2 * 1000});
+        return;
+      }
+      if (this.signSecretkey == null || this.signSecretkey.length !== 32 || !Number.isInteger(signValid) || description.length > 180) {
         Message({message: "参数错误", type: "error", duration: 2 * 1000});
         return;
       }
-      if (this.signValid < 3 || this.signValid > 180) {
-        Message({message: "签名时效在 3 秒~180 秒之间", type: "error", duration: 2 * 1000});
+      if (signValid < 5 || signValid > 180) {
+        Message({message: "签名时效在 5 秒~180 秒之间", type: "error", duration: 2 * 1000});
         return;
       }
       this.submitLoading = true;
       let params = {
         secretkey: this.signSecretkey,
-        valid: this.signValid,
+        valid: signValid,
         description: description
       };
       if (this.signatureAdd) {
@@ -357,6 +417,13 @@ export default {
   max-width: 220px;
 }
 
+.signature-page__select-tip {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 18px;
+  color: #94a3b8;
+}
+
 ::v-deep .signature-page__table-actions .el-popover__reference-wrapper {
   display: inline-flex;
 }
@@ -365,5 +432,18 @@ export default {
   display: inline-flex;
   align-items: center;
   padding: 4px 12px;
+}
+</style>
+
+<style lang="scss">
+/* 下拉挂在 body 下，需用非 scoped 样式把下拉撑高并弱化分组标题 */
+.signature-page__select-pop .el-select-dropdown__wrap {
+  max-height: 380px;
+}
+
+.signature-page__select-pop .el-select-group__title {
+  font-weight: 600;
+  color: #475569;
+  background: #f8fafc;
 }
 </style>
